@@ -75,6 +75,34 @@ class AiChatResponse(BaseModel):
     answer: str
 
 
+class SaleCardProductInfo(BaseModel):
+    productId: str
+    name: str
+    nickname: Optional[str] = ""
+    category: Optional[str] = ""
+
+
+class SaleCardManagementInfo(BaseModel):
+    purchaseDate: Optional[str] = None
+    usageDays: Optional[int] = None
+    warrantyMonths: Optional[int] = None
+    warrantyEndDate: Optional[str] = None
+    warrantyStatus: Literal["ACTIVE", "EXPIRED", "UNKNOWN"] = "UNKNOWN"
+    repairCount: int = Field(ge=0)
+    hasRecall: bool
+    hasOwnershipTransfer: bool
+
+
+class SaleCardAnalyzeRequest(BaseModel):
+    product: SaleCardProductInfo
+    managementInfo: SaleCardManagementInfo
+
+
+class SaleCardAnalyzeResponse(BaseModel):
+    score: int = Field(ge=0, le=100)
+    analysis: str
+
+
 # 서버 상태 확인용 health check API
 @app.get("/health")
 def health():
@@ -178,6 +206,25 @@ def generate_ai_chat_answer(request: AiChatRequest):
         return JSONResponse(
             status_code=500,
             content={"message": "AI 응답 생성 중 오류가 발생했습니다."}
+        )
+
+
+# 제품 관리 정보를 바탕으로 판매 카드 점수와 분석 내용을 생성하는 API
+@app.post("/ai/sale-cards/analyze", response_model=SaleCardAnalyzeResponse)
+def analyze_sale_card(request: SaleCardAnalyzeRequest):
+    try:
+        result = generate_sale_card_analysis(request)
+
+        return SaleCardAnalyzeResponse(
+            score=result["score"],
+            analysis=result["analysis"]
+        )
+
+    except Exception as e:
+        print("[ERROR] 판매 카드 분석 실패:", e)
+        return JSONResponse(
+            status_code=500,
+            content={"message": "AI 판매 카드 분석 중 오류가 발생했습니다."}
         )
 
 
@@ -1041,6 +1088,80 @@ def generate_chat_answer(request: AiChatRequest) -> str:
     )
 
     return response.output_text.strip()
+
+
+# 제품 관리 이력을 바탕으로 판매 카드 점수와 분석 내용을 생성
+def generate_sale_card_analysis(request: SaleCardAnalyzeRequest) -> dict:
+    product = request.product
+    info = request.managementInfo
+
+    # 제품 정보와 관리 이력을 AI 프롬프트에 전달
+    prompt = f"""
+        너는 ORE 서비스의 중고 판매 지원 AI야.
+
+        아래 제품 관리 정보를 바탕으로 0점부터 100점 사이의 제품 관리 참고 점수와 분석 내용을 작성해.
+
+        제품 정보:
+        - 제품명: {product.name}
+        - 별칭: {product.nickname}
+        - 카테고리: {product.category}
+
+        관리 정보:
+        - 구매일: {info.purchaseDate}
+        - 사용 기간: {info.usageDays}일
+        - 보증기간: {info.warrantyMonths}개월
+        - 보증 만료일: {info.warrantyEndDate}
+        - 보증 상태: {info.warrantyStatus}
+        - 수리 이력 횟수: {info.repairCount}회
+        - 리콜 이력 존재 여부: {info.hasRecall}
+        - 소유권 이전 이력 존재 여부: {info.hasOwnershipTransfer}
+
+        점수 작성 규칙:
+        1. score는 반드시 0~100 사이 정수로 작성해.
+        2. 사용 기간, 보증 상태, 수리 이력, 리콜 이력, 소유권 이전 이력을 종합해 점수를 산정해.
+        3. 리콜 이력이 있다고 해서 제품의 실제 위험 여부를 단정하지 마.
+        4. 소유권 이전 이력이 있다고 해서 품질이 낮다고 단정하지 마.
+        5. 가격, 거래 가능 여부, 안전성, 실제 품질을 보증하지 마.
+        6. 전달되지 않은 정보는 추측하지 마.
+        7. analysis는 한국어 2~3문장으로 작성해.
+        8. 판매자가 구매자에게 함께 안내하면 좋은 관리 정보를 포함해.
+
+        반드시 아래 JSON 형식으로만 답해.
+        마크다운, 코드블록, 설명 문장은 절대 넣지 마.
+
+        {{
+          "score": 79,
+          "analysis": "제품 관리 상태에 대한 분석 내용"
+        }}
+    """
+
+    # OpenAI 모델에 판매 카드 분석 요청
+    response = client.responses.create(
+        model=OPENAI_MODEL,
+        input=[
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ]
+    )
+
+    # AI 응답 JSON을 파싱
+    result = json.loads(response.output_text.strip())
+
+    # 점수를 0~100 범위의 정수로 보정
+    score = int(result.get("score", 0))
+    score = max(0, min(100, score))
+
+    # 분석 내용이 비어 있으면 실패 처리
+    analysis = str(result.get("analysis", "")).strip()
+    if not analysis:
+        raise ValueError("판매 카드 분석 내용이 없습니다.")
+
+    return {
+        "score": score,
+        "analysis": analysis
+    }
 
 
 # AI 채팅 답변 생성을 위한 프롬프트 구성
